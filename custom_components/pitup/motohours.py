@@ -35,7 +35,8 @@ class MotohoursTracker:
         self.trackers = {int(vid): ent for vid, ent in trackers.items() if ent}
         self._store = Store(hass, 1, f"{DOMAIN}.motohours.{entry_id}")
         self._sessions: dict[int, dict] = {}  # {vehicle_id: {"start": iso, "base": float}}
-        # Фінальні значення, що не дійшли в PitUp (мережа) - повтор раз на 15 хв: {vehicle_id: value}
+        # Значення, які PitUp ще не підтвердив (мережа) - повтор раз на 15 хв: {vehicle_id: value}.
+        # Поки вони тут, лічильник у зведенні застарілий: нова сесія рахує від більшого з двох.
         self._pending: dict[int, float] = {}
         self._unsubs: list = []
 
@@ -57,7 +58,7 @@ class MotohoursTracker:
             if running and vid not in self._sessions:
                 self._begin(vid, now)
             elif not running and vid in self._sessions:
-                # Зупинилась, поки HA не працював: час до останнього запису вже в PitUp.
+                # Зупинилась, поки HA не працював: час до останнього запису вже в PitUp або в _pending.
                 self._sessions.pop(vid, None)
         await self._save()
         self._unsubs.append(async_track_state_change_event(
@@ -75,13 +76,15 @@ class MotohoursTracker:
         return state is not None and state.state == STATE_ON
 
     def _begin(self, vehicle_id: int, now: datetime) -> None:
-        """Сесія роботи: база - фактичний лічильник у PitUp (не оцінка за середнім)."""
+        """Сесія роботи: база - фактичний лічильник у PitUp (не оцінка за середнім) або більше
+        значення, яке туди ще не дійшло."""
         v = self.coordinator.vehicle(vehicle_id) or {}
         base = v.get("counter", v.get("mileage"))
         if base is None:
             _LOGGER.warning("PitUp: техніка id %s недоступна - мотогодини не рахуються", vehicle_id)
             return
-        self._sessions[vehicle_id] = {"start": now.isoformat(), "base": float(base)}
+        base = max(float(base), self._pending.get(vehicle_id, 0.0))
+        self._sessions[vehicle_id] = {"start": now.isoformat(), "base": base}
 
     def value(self, vehicle_id: int, now: datetime) -> float | None:
         s = self._sessions.get(vehicle_id)
@@ -91,11 +94,16 @@ class MotohoursTracker:
         return round(s["base"] + max(hours, 0), 2)
 
     async def _send(self, vehicle_id: int, value: float) -> dict | None:
+        # Записуємо ДО запиту: техніку можуть увімкнути знову, поки він іде. Лише більше значення.
+        self._pending[vehicle_id] = max(value, self._pending.get(vehicle_id, 0.0))
         try:
-            return await self.coordinator.async_set_counter(vehicle_id, value, quiet=True)
+            body = await self.coordinator.async_set_counter(vehicle_id, value, quiet=True)
         except HomeAssistantError as err:
             _LOGGER.warning("PitUp: мотогодини (id %s) не записано: %s", vehicle_id, err)
             return None
+        if self._pending.get(vehicle_id, 0.0) <= value:  # більше, що з'явилось за цей час, - лишається
+            self._pending.pop(vehicle_id, None)
+        return body
 
     async def _push(self, vehicle_id: int, now: datetime) -> None:
         value = self.value(vehicle_id, now)
@@ -130,16 +138,14 @@ class MotohoursTracker:
                 # Сесію закриваємо ДО запиту: увімкнули знову, поки йде запит, - нова сесія.
                 value = self.value(vid, now)
                 self._sessions.pop(vid, None)
-                if value is not None and await self._send(vid, value) is None:
-                    self._pending[vid] = value  # не дійшло - повтор раз на 15 хв
-                else:
-                    self._pending.pop(vid, None)
+                if value is not None:
+                    await self._send(vid, value)  # не дійшло - повтор раз на 15 хв
         await self._save()
 
     async def _on_interval(self, now: datetime) -> None:
         for vid, value in list(self._pending.items()):
-            if await self._send(vid, value) is not None:
-                self._pending.pop(vid, None)
+            if vid not in self._sessions:  # працює - нижче піде більше значення сесії
+                await self._send(vid, value)
         for vid in list(self._sessions):
             await self._push(vid, dt_util.utcnow())
         await self._save()

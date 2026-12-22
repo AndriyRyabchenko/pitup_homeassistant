@@ -3,6 +3,7 @@ from datetime import timedelta
 
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
+from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMockResponse
 
 from custom_components.pitup.const import DOMAIN
 
@@ -188,6 +189,86 @@ async def test_final_value_retried_after_network_error(hass, aioclient_mock, fre
     async_fire_time_changed(hass, dt_util.utcnow())
     await hass.async_block_till_done()
     assert _posts(aioclient_mock) == [0.2]
+
+
+def _offline(aioclient_mock):
+    import aiohttp
+
+    aioclient_mock.post(ODOMETER, exc=aiohttp.ClientError("offline"))
+
+
+async def _run(hass, freezer, **duration):
+    hass.states.async_set(GEN, "on")
+    await hass.async_block_till_done()
+    freezer.tick(timedelta(**duration))
+    hass.states.async_set(GEN, "off")
+    await hass.async_block_till_done()
+
+
+async def _back_online(hass, aioclient_mock, freezer, value):
+    aioclient_mock.clear_requests()
+    aioclient_mock.post(ODOMETER, json={"ok": True, "applied": True, "value": value})
+    freezer.tick(timedelta(minutes=15))
+    async_fire_time_changed(hass, dt_util.utcnow())
+    await hass.async_block_till_done()
+
+
+async def test_offline_runs_add_up(hass, aioclient_mock, freezer):
+    """Без інтернету генератор працював двічі (5 і 3 год): у PitUp іде 108, а не 103."""
+    hass.states.async_set(GEN, "off")
+    await _setup(hass, aioclient_mock, _gen(100.0), tracked={"1": GEN})
+    _offline(aioclient_mock)
+    await _run(hass, freezer, hours=5)
+    await _run(hass, freezer, hours=3)
+    await _back_online(hass, aioclient_mock, freezer, 108.0)
+    assert _posts(aioclient_mock) == [108.0]
+
+
+async def test_restart_during_final_request_keeps_hours(hass, aioclient_mock, freezer):
+    """Увімкнули знову, поки фінальний запит ще йде: нова сесія рахує від нього, а не зі старого зведення."""
+    import asyncio
+
+    hass.states.async_set(GEN, "off")
+    await _setup(hass, aioclient_mock, _gen(100.0), tracked={"1": GEN})
+    release = asyncio.Event()
+
+    async def slow(method, url, data):
+        await release.wait()
+        return AiohttpClientMockResponse(method, url, json={"ok": True, "applied": True, "value": data["value"]})
+
+    aioclient_mock.post(ODOMETER, side_effect=slow)
+    hass.states.async_set(GEN, "on")
+    await hass.async_block_till_done()
+    freezer.tick(timedelta(hours=5))
+    hass.states.async_set(GEN, "off")
+    await asyncio.sleep(0)
+    hass.states.async_set(GEN, "on")
+    for _ in range(5):
+        await asyncio.sleep(0)
+    release.set()
+    await hass.async_block_till_done()
+    freezer.tick(timedelta(hours=3))
+    hass.states.async_set(GEN, "off")
+    await hass.async_block_till_done()
+    assert _posts(aioclient_mock)[-1] == 108.0
+
+
+async def test_offline_run_ended_while_ha_was_down(hass, aioclient_mock, freezer):
+    """Без інтернету HA перезапустився, а генератор тим часом зупинили: години до останнього запису - не губляться."""
+    hass.states.async_set(GEN, "off")
+    entry = await _setup(hass, aioclient_mock, _gen(100.0), tracked={"1": GEN})
+    _offline(aioclient_mock)
+    hass.states.async_set(GEN, "on")
+    await hass.async_block_till_done()
+    freezer.tick(timedelta(hours=2))
+    async_fire_time_changed(hass, dt_util.utcnow())
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    hass.states.async_set(GEN, "off")
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    await _back_online(hass, aioclient_mock, freezer, 102.0)
+    assert _posts(aioclient_mock) == [102.0]
 
 
 async def test_options_keep_bindings_of_missing_vehicles(hass, aioclient_mock):
